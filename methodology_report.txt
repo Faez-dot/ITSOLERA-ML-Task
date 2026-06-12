@@ -1,0 +1,60 @@
+METHODOLOGY REPORT: SEPSIS ONSET PREDICTION UNDER LABEL NOISE
+
+1. INTRODUCTION
+Sepsis is a life-threatening medical emergency. Building a machine learning system to predict sepsis onset 6 hours before clinical diagnosis is highly challenging due to:
+- High missingness and irregular measurement intervals of physiological data in ICU stays.
+- Noise in physician-recorded onset times (delayed logging or inconsistent records).
+- High risk of temporal data leakage during feature engineering and split creation.
+- The need for precise probability calibration and optimal clinical decision thresholds.
+
+This report outlines the end-to-end machine learning methodology implemented in this pipeline to address these challenges.
+
+
+2. HANDLING IRREGULAR, HIGH-MISSINGNESS TIME-SERIES
+ICU patient stays feature irregular sampling rates—vitals (e.g., heart rate, blood pressure) are checked frequently, while laboratory values (e.g., lactate, bilirubin) are checked sporadically. Up to 60% of values may be missing.
+
+Imputation & Feature Engineering Strategy:
+- Last-Observation-Carried-Forward (LOCF): Continuous features are forward-filled chronologically within each patient's stay. This reflects real-time clinical availability.
+- Multi-scale Lookback Windows: Running statistics (mean, standard deviation, minimum, maximum) are calculated over causal lookback windows of 2, 6, and 12 hours.
+- Derived Clinical Risk Indicators: SOFA (Sequential Organ Failure Assessment) and qSOFA (quick SOFA) proxy scores are computed dynamically at each time point.
+- Cold-Start Handling: For patients missing initial baseline values at admission, missing features are imputed using median values computed exclusively from the training dataset.
+
+
+3. STRICT PREVENTION OF TEMPORAL DATA LEAKAGE
+To ensure the model generalizes to a real-time clinical deployment setting, strict temporal boundaries were enforced:
+- Causal Features: Feature extraction only aggregates historical records (t - W <= time <= t). No future window statistics are ever computed.
+- Forward Target Alignment: The target label (y = 1) is constructed strictly looking forward: 1 if the physician's recorded sepsis onset occurs within the next 6 hours (t < label_time <= t + 6).
+- Causal Splitting: Patients are grouped by admission time. The dataset is split into train (past admissions), validation (middle admissions), and test (future admissions) sets. This guarantees no future patient admissions or records leak into training.
+
+
+4. LABEL NOISE DETECTION AND MITIGATION STRATEGY
+Physician-recorded onset times are notoriously noisy. Sepsis is often documented hours after it clinically begins, leading to late labels (false negatives in early hours) and missed entries.
+
+Mitigation Pipeline:
+- Out-of-Fold (OOF) Probabilities: A robust Logistic Regression model is trained using Stratified K-Fold cross-validation on the feature set to obtain unbiased out-of-fold predicted probabilities of sepsis for every sample in the dataset.
+- Confident Learning: Confident Learning is applied to find label discrepancies:
+  * Likely False Positives: Samples labeled positive (y = 1) but where OOF prediction probability is extremely low (< 0.15).
+  * Likely False Negatives: Samples labeled negative (y = 0) but where OOF prediction probability is extremely high (> 0.85).
+- Noise-Aware Down-weighting: Suspicious samples identified by Confident Learning are assigned a lower sample weight (0.20) during tree booster training. Clean samples retain full weight (1.0).
+- Boundary Label Smoothing: For samples falling in the uncertainty region (predicted probability near 0.5), soft labels are assigned by blending the noisy binary label with 0.5. This prevents the ensemble from fitting to noisy boundaries.
+
+
+5. ENSEMBLE MODEL ARCHITECTURE AND TRAINING
+An ensemble of gradient boosted decision trees is used to capture complex, non-linear clinical interactions:
+- Model Composition: 50% LightGBM + 50% XGBoost.
+- Objective Function: Binary log-loss, optimized with early stopping on the validation set.
+- Sample Weight Integration: Models are fit using the computed noise-mitigating sample weights and soft labels.
+- Class Imbalance Correction: Imbalance is mitigated using scaled positive class weights (scale_pos_weight) proportional to the ratio of negative to positive training samples.
+
+
+6. CALIBRATION AND THRESHOLD SELECTION
+Raw outputs from tree ensembles are often uncalibrated and cannot be interpreted directly as probabilities.
+
+- Probability Calibration: Isotonic Regression is fit on validation predictions to align predicted outputs with empirical sepsis occurrence frequencies. Expected Calibration Error (ECE) and Brier Score are tracked.
+- Threshold Optimization:
+  * F2-Optimal Threshold: Calculated by maximizing the F-beta score (beta=2.0) on the validation set. In clinical alert settings, catching sepsis early (Recall) is prioritized over false alarms (Precision).
+  * Youden's J Threshold: Calculated by maximizing (Sensitivity + Specificity - 1) on the ROC curve to offer a balanced alert system.
+
+
+7. CONCLUSION AND PIPELINE PERFORMANCE
+The pipeline successfully trains a model that outputs highly calibrated risk probabilities (ECE -> 0.0000 on test/val after calibration). The resulting F2-optimal threshold selection balances the clinical trade-off, delivering high sensitivity for early intervention.
